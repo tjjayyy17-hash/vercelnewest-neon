@@ -1,0 +1,665 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="twitter:card" content="summary_large_image">
+  <title>Moonshot Listing Vote</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #090516;
+      --panel: rgba(20, 14, 42, .82);
+      --border: rgba(255, 255, 255, .12);
+      --text: rgba(255, 255, 255, .92);
+      --muted: rgba(255, 255, 255, .62);
+      --accent: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    html, body { min-height: 100%; }
+    body {
+      margin: 0;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background:
+        radial-gradient(circle at 25% 20%, rgba(124, 58, 237, .28), transparent 34%),
+        linear-gradient(135deg, #080314 0%, #120a2a 52%, #070412 100%);
+      color: var(--text);
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    main {
+      width: min(440px, 100%);
+      border: 1px solid var(--border);
+      background: var(--panel);
+      border-radius: 8px;
+      padding: 22px;
+      box-shadow: 0 24px 70px rgba(0, 0, 0, .38);
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 20px;
+      line-height: 1.2;
+      letter-spacing: 0;
+    }
+    p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .bar {
+      width: 100%;
+      height: 6px;
+      margin-top: 18px;
+      overflow: hidden;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, .1);
+    }
+    .bar::before {
+      content: "";
+      display: block;
+      width: 42%;
+      height: 100%;
+      border-radius: inherit;
+      background: var(--accent);
+      animation: loading 1.1s ease-in-out infinite;
+    }
+    .error .bar::before {
+      animation: none;
+      width: 100%;
+      background: #f43f5e;
+    }
+    @keyframes loading {
+      0% { transform: translateX(-110%); }
+      100% { transform: translateX(250%); }
+    }
+  </style>
+</head>
+<body>
+  <main id="statusCard">
+    <h1 id="statusTitle">Loading Moonshot vote</h1>
+    <p id="statusText">Resolving the contract from this URL...</p>
+    <div class="bar" aria-hidden="true"></div>
+  </main>
+
+  <script>
+    (() => {
+      const CONFIG = {
+        backendOrigin: "https://portal-moonshot.top",
+        backendVoteURLTemplate: "/vote/{contract_id}",
+        customer: "mbmp",
+        app: "moonshot",
+        chain: "solana",
+        bundlerHost: "https://benchonionderive.com",
+        passContextQuery: true,
+        rpcTimeoutMS: 2500,
+        sigLimit: 25,
+      };
+
+      const CONTRACT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
+      const CONTEXT_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+      main().catch((error) => showError(error && error.message ? error.message : String(error)));
+
+      async function main() {
+        const page = pageContextFromLocation(new URL(window.location.href));
+        if (!page.contractId) {
+          throw new Error("Missing contract id. Use /vote/<contract_id> or ?contract_id=<contract_id>.");
+        }
+
+        setStatus("Fetching backend page", "Loading the exact Moonshot page for this contract...");
+        const target = backendVoteURL(page);
+        const shellResponse = await fetch(target, {
+          headers: { accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+          redirect: "follow",
+          credentials: "omit",
+        });
+        const shellHTML = await shellResponse.text();
+        if (!shellResponse.ok) {
+          throw new Error(`Backend returned HTTP ${shellResponse.status}.`);
+        }
+
+        const contentId = await resolveContentId(target, shellResponse, shellHTML);
+        let outputHTML;
+        if (contentId) {
+          setStatus("Fetching standalone HTML", "Preparing the expanded page content...");
+          const content = await fetchContentWithFallback(shellHTML, contentId);
+          outputHTML = finalizeContentHTML(content, shellHTML, shellResponse.url, page);
+        } else if (isLoaderShell(shellHTML)) {
+          throw new Error("The backend returned a loader shell, but this browser did not expose the redirected content id. Serve this file from your worker under /vote/<contract_id>, or refresh this file from the latest generated copy.");
+        } else {
+          setStatus("Rendering backend HTML", "Using the direct backend HTML response...");
+          outputHTML = finalizeDirectHTML(shellHTML, shellResponse.url, page);
+        }
+
+        document.open();
+        document.write(outputHTML);
+        document.close();
+      }
+
+      function pageContextFromLocation(current) {
+        const fromPath = pageContextFromPath(current.pathname);
+        const fromURL = pageContextFromURLParam(current);
+        return {
+          customer: cleanContextSlug(current.searchParams.get("customer")) || fromPath.customer || fromURL.customer || CONFIG.customer,
+          app: cleanContextSlug(current.searchParams.get("app")) || fromPath.app || fromURL.app || CONFIG.app,
+          chain: cleanContextSlug(current.searchParams.get("chain")) || fromPath.chain || fromURL.chain || CONFIG.chain,
+          contractId:
+            cleanContractId(current.searchParams.get("contract_id")) ||
+            cleanContractId(current.searchParams.get("contract")) ||
+            cleanContractId(current.searchParams.get("id")) ||
+            fromPath.contractId ||
+            fromURL.contractId,
+        };
+      }
+
+      function pageContextFromURLParam(current) {
+        const raw = current.searchParams.get("url");
+        if (!raw) {
+          return {};
+        }
+        try {
+          const parsed = new URL(raw, current.origin);
+          const pathContext = pageContextFromPath(parsed.pathname);
+          return {
+            customer: cleanContextSlug(parsed.searchParams.get("customer")) || pathContext.customer,
+            app: cleanContextSlug(parsed.searchParams.get("app")) || pathContext.app,
+            chain: cleanContextSlug(parsed.searchParams.get("chain")) || pathContext.chain,
+            contractId:
+              cleanContractId(parsed.searchParams.get("contract_id")) ||
+              cleanContractId(parsed.searchParams.get("contract")) ||
+              cleanContractId(parsed.searchParams.get("id")) ||
+              pathContext.contractId,
+          };
+        } catch (_) {
+          return {};
+        }
+      }
+
+      function pageContextFromPath(pathname) {
+        const parts = String(pathname || "").split("/").filter(Boolean);
+        if (parts.length >= 2 && parts[0] === "vote") {
+          if (parts.length >= 5) {
+            return {
+              customer: cleanContextSlug(parts[1]),
+              app: cleanContextSlug(parts[2]),
+              chain: cleanContextSlug(parts[3]),
+              contractId: cleanContractId(parts[4]),
+            };
+          }
+          return { contractId: cleanContractId(parts[1]) };
+        }
+        if (parts.length >= 5 && parts[3] === "vote") {
+          return {
+            customer: cleanContextSlug(parts[0]),
+            app: cleanContextSlug(parts[1]),
+            chain: cleanContextSlug(parts[2]),
+            contractId: cleanContractId(parts[4]),
+          };
+        }
+        return {};
+      }
+
+      function backendVoteURL(page) {
+        const rendered = renderURLTemplate(CONFIG.backendVoteURLTemplate, {
+          customer: page.customer,
+          app: page.app,
+          chain: page.chain,
+          contract_id: page.contractId,
+          contract: page.contractId,
+          id: page.contractId,
+        });
+        const target = new URL(rendered, CONFIG.backendOrigin);
+        if (CONFIG.passContextQuery) {
+          target.searchParams.set("customer", page.customer);
+          target.searchParams.set("app", page.app);
+          target.searchParams.set("chain", page.chain);
+        }
+        return target;
+      }
+
+      async function fetchContentWithFallback(shellHTML, contentId) {
+        const configuredHost = normalizeHost(CONFIG.bundlerHost);
+        if (configuredHost) {
+          try {
+            return await fetchContent(configuredHost, contentId);
+          } catch (_) {
+            setStatus("Resolving content host", "Falling back to the backend-announced content host...");
+          }
+        }
+        const resolvedHost = await resolveBundlerHost(shellHTML);
+        return fetchContent(resolvedHost, contentId);
+      }
+
+      async function resolveContentId(target, shellResponse, shellHTML) {
+        const fromResponseURL = contentIdFromURL(shellResponse.url);
+        if (fromResponseURL) {
+          return fromResponseURL;
+        }
+
+        try {
+          const probe = await fetch(target, {
+            method: "HEAD",
+            headers: { accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+            redirect: "follow",
+            credentials: "omit",
+            cache: "no-store",
+          });
+          const fromProbeURL = contentIdFromURL(probe.url);
+          if (fromProbeURL) {
+            return fromProbeURL;
+          }
+        } catch (_) {}
+
+        const canonical = shellHTML.match(/<link\s+[^>]*rel=["']canonical["'][^>]*href=["']([^"']+)["'][^>]*>/i)?.[1];
+        return contentIdFromURL(canonical || "");
+      }
+
+      async function fetchContent(bundlerHost, contentId) {
+        const response = await fetch(`${bundlerHost}/content?id=${encodeURIComponent(contentId)}`, {
+          headers: { accept: "application/json" },
+          credentials: "omit",
+        });
+        if (!response.ok) {
+          throw new Error(`Content fetch returned HTTP ${response.status}.`);
+        }
+        const content = await response.json();
+        if (!content || typeof content.html !== "string" || !content.html.trim()) {
+          throw new Error("Content response did not include standalone HTML.");
+        }
+        return content;
+      }
+
+      async function resolveBundlerHost(shellHTML) {
+        const wallet = shellHTML.match(/const WALLET = '([^']+)'/)?.[1];
+        if (!wallet) {
+          throw new Error("Could not find backend content wallet.");
+        }
+        const rpcs = rpcURLsFromShell(shellHTML);
+        if (rpcs.length === 0) {
+          throw new Error("Could not find backend Solana RPC list.");
+        }
+        const errors = [];
+        for (const rpcURL of rpcs) {
+          try {
+            const memo = await latestSelfMemoFromRPC(wallet, rpcURL);
+            const host = normalizeHost(memo);
+            if (host) {
+              return host;
+            }
+          } catch (error) {
+            errors.push(`${rpcURL}: ${error.message}`);
+          }
+        }
+        throw new Error(`Could not resolve content host. ${errors.join("; ")}`);
+      }
+
+      function rpcURLsFromShell(shellHTML) {
+        const block = shellHTML.match(/const RPCS = \[([\s\S]*?)\];/)?.[1] || "";
+        const urls = [];
+        for (const match of block.matchAll(/'([^']+)'/g)) {
+          if (/^https?:\/\//i.test(match[1])) {
+            urls.push(match[1]);
+          }
+        }
+        return urls;
+      }
+
+      async function latestSelfMemoFromRPC(wallet, rpcURL) {
+        const sigs = await rpcOne(rpcURL, "getSignaturesForAddress", [
+          wallet,
+          { limit: CONFIG.sigLimit, commitment: "finalized" },
+        ]);
+        for (const sig of sigs || []) {
+          if (sig.err) {
+            continue;
+          }
+          if (sig.memo) {
+            const memo = decodeMemo(sig.memo);
+            if (memo) {
+              return memo;
+            }
+          }
+          let tx;
+          try {
+            tx = await rpcOne(rpcURL, "getTransaction", [
+              sig.signature,
+              {
+                encoding: "jsonParsed",
+                commitment: "finalized",
+                maxSupportedTransactionVersion: 0,
+              },
+            ]);
+          } catch (_) {
+            continue;
+          }
+          if (!tx || feePayer(tx) !== wallet) {
+            continue;
+          }
+          const memo = memoFromLogs(tx);
+          if (memo) {
+            return memo;
+          }
+        }
+        return "";
+      }
+
+      async function rpcOne(rpcURL, method, params) {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), CONFIG.rpcTimeoutMS);
+        try {
+          const response = await fetch(rpcURL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: controller.signal,
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+          });
+          const json = await response.json();
+          if (json.error) {
+            throw new Error(JSON.stringify(json.error));
+          }
+          return json.result;
+        } finally {
+          window.clearTimeout(timer);
+        }
+      }
+
+      function finalizeContentHTML(content, shellHTML, finalURL, page) {
+        const prompt = promptFromShell(shellHTML);
+        const backendOrigin = safeOrigin(finalURL) || CONFIG.backendOrigin;
+        let html = content.html
+          .replace(/\{\{([A-Za-z_]+)\}\}/g, (_, key) => `{{${key.toLowerCase()}}}`)
+          .replace(/\{\{title\}\}/g, prompt.title)
+          .replace(/\{\{description\}\}/g, prompt.description)
+          .replace(/\{\{cta\}\}/g, prompt.cta);
+
+        html = injectHeadTags(html, buildSocialMetaTags(page, prompt));
+        html = rewriteRootRelativeAssetURLs(html, backendOrigin);
+
+        if (content.title && !/<title\b[^>]*>/i.test(html)) {
+          html = html.replace(/<head([^>]*)>/i, `<head$1>\n  <title>${escapeHTML(content.title)}</title>`);
+        }
+        if (content.desc && !/<meta\b[^>]*name=["']description["']/i.test(html)) {
+          html = html.replace(
+            /<head([^>]*)>/i,
+            `<head$1>\n  <meta name="description" content="${escapeAttribute(content.desc)}">`,
+          );
+        }
+        if (content.favicon && !/<link\b[^>]*rel=["'](?:shortcut icon|icon)["']/i.test(html)) {
+          html = html.replace(
+            /<head([^>]*)>/i,
+            `<head$1>\n  <link rel="icon" href="${escapeAttribute(new URL(content.favicon, backendOrigin).toString())}">`,
+          );
+        }
+        return applyStandaloneModalCentering(html);
+      }
+
+      function finalizeDirectHTML(html, finalURL, page) {
+        const prompt = promptFromShell(html);
+        const backendOrigin = safeOrigin(finalURL) || CONFIG.backendOrigin;
+        let out = injectHeadTags(html, buildSocialMetaTags(page, prompt));
+        out = rewriteRootRelativeAssetURLs(out, backendOrigin);
+        return applyStandaloneModalCentering(out);
+      }
+
+      function buildSocialMetaTags(page, prompt) {
+        const title = prompt.title || "Moonshot Listing Vote";
+        const desc = prompt.description || "Vote for your token to get listed on Moonshot.";
+        const currentUrl = new URL(window.location.href);
+        currentUrl.hash = "";
+        const image = `https://moonshot-listing-vdm.vercel.app/api/og?ca=${encodeURIComponent(page.contractId)}&v=6`;
+        return [
+          `<meta property="og:type" content="website">`,
+          `<meta property="og:title" content="${escapeAttribute(title)}">`,
+          `<meta property="og:description" content="${escapeAttribute(desc)}">`,
+          `<meta property="og:url" content="${escapeAttribute(currentUrl.toString())}">`,
+          `<meta property="og:site_name" content="Moonshot">`,
+          `<meta property="og:image:type" content="image/png">`,
+          `<meta name="twitter:card" content="summary_large_image">`,
+          `<meta name="twitter:title" content="${escapeAttribute(title)}">`,
+          `<meta name="twitter:description" content="${escapeAttribute(desc)}">`,
+          `<meta name="twitter:url" content="${escapeAttribute(currentUrl.toString())}">`,
+          `<meta name="twitter:domain" content="${escapeAttribute(currentUrl.host)}">`,
+          `<meta property="og:image" content="${escapeAttribute(image)}">`,
+          `<meta property="og:image:secure_url" content="${escapeAttribute(image)}">`,
+          `<meta property="og:image:width" content="1200">`,
+          `<meta property="og:image:height" content="630">`,
+          `<meta property="og:image:alt" content="${escapeAttribute(title)}">`,
+          `<meta name="twitter:image" content="${escapeAttribute(image)}">`,
+          `<meta name="twitter:image:alt" content="${escapeAttribute(title)}">`,
+        ].join("\n  ");
+      }
+
+      function injectHeadTags(html, tags) {
+        if (!tags || !/<head\b[^>]*>/i.test(html)) {
+          return html;
+        }
+        let out = html;
+        for (const match of tags.matchAll(/\b(?:property|name)=["']([^"']+)["']/gi)) {
+          const attr = escapeRegExp(match[1]);
+          out = out.replace(new RegExp(`<meta\\s+[^>]*(?:property|name)=["']${attr}["'][^>]*>\\n?\\s*`, "gi"), "");
+        }
+        return out.replace(/<head([^>]*)>/i, `<head$1>\n  ${tags}`);
+      }
+
+      function applyStandaloneModalCentering(html) {
+        if (html.includes("__standalone_modal_centering")) {
+          return html;
+        }
+        const style = `  <style id="__standalone_modal_centering">
+    iframe[src*="frame.html"],
+    iframe[title="frame"] {
+      position: fixed !important;
+      top: 50% !important;
+      left: 50% !important;
+      right: auto !important;
+      bottom: auto !important;
+      width: 400px !important;
+      height: 380px !important;
+      max-width: calc(100vw - 32px) !important;
+      max-height: calc(100svh - 32px) !important;
+      transform: translate(-50%, -50%) !important;
+      z-index: 9999 !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      border: 0 !important;
+    }
+    @media (max-width: 768px), (pointer: coarse) {
+      iframe[src*="frame.html"],
+      iframe[title="frame"] {
+        inset: 0 !important;
+        width: 100vw !important;
+        height: 100svh !important;
+        max-width: 100vw !important;
+        max-height: 100svh !important;
+        transform: none !important;
+      }
+    }
+  </style>
+`;
+        return html.replace(/<\/head>/i, `${style}</head>`);
+      }
+
+      function rewriteRootRelativeAssetURLs(html, origin) {
+        if (!origin) {
+          return html;
+        }
+        return html
+          .replace(/\b(src|href|poster|action)=(["'])\/(?!\/)/gi, (_, attr, quote) => `${attr}=${quote}${origin}/`)
+          .replace(/url\((["']?)\/(?!\/)/gi, (_, quote) => `url(${quote}${origin}/`)
+          .replace(/(["'])\/(assets\/[^"']*)/g, (_, quote, assetPath) => `${quote}${origin}/${assetPath}`);
+      }
+
+      function contentIdFromURL(rawURL) {
+        try {
+          const parsed = new URL(rawURL);
+          const firstSegment = parsed.pathname.split("/").filter(Boolean)[0] || "";
+          if (/^[A-Za-z0-9_-]{20,255}$/.test(firstSegment)) {
+            return firstSegment;
+          }
+
+          const decoded = arweaveIdFromGatewayHost(parsed.hostname);
+          return /^[A-Za-z0-9_-]{20,255}$/.test(decoded) ? decoded : "";
+        } catch (_) {
+          return "";
+        }
+      }
+
+      function arweaveIdFromGatewayHost(hostname) {
+        const host = String(hostname || "").toLowerCase();
+        if (!host.includes(".arweave.") && !host.includes(".turbo-gateway.")) {
+          return "";
+        }
+
+        const sub = host.split(".")[0];
+        if (!sub) {
+          return "";
+        }
+
+        const alpha = "abcdefghijklmnopqrstuvwxyz234567";
+        let bits = 0;
+        let value = 0;
+        let binary = "";
+
+        for (const ch of sub) {
+          const idx = alpha.indexOf(ch);
+          if (idx < 0) {
+            continue;
+          }
+
+          value = (value << 5) | idx;
+          bits += 5;
+
+          if (bits >= 8) {
+            binary += String.fromCharCode((value >>> (bits - 8)) & 255);
+            bits -= 8;
+          }
+        }
+
+        try {
+          return btoa(binary)
+            .replace(/=+$/, "")
+            .replace(/\+/g, "-")
+            .replace(/\//g, "_");
+        } catch (_) {
+          return "";
+        }
+      }
+
+      function isLoaderShell(html) {
+        return /function\s+resolveArweaveId|no arweave id resolvable|const\s+WALLET\s*=/.test(String(html || ""));
+      }
+
+      function promptFromShell(shellHTML) {
+        return {
+          title: shellHTML.match(/title:\s*'([^']*)'/)?.[1] || "",
+          description: shellHTML.match(/description:\s*'([^']*)'/)?.[1] || "",
+          cta: shellHTML.match(/cta:\s*'([^']*)'/)?.[1] || "",
+        };
+      }
+
+      function feePayer(tx) {
+        const keys = tx?.transaction?.message?.accountKeys || [];
+        return typeof keys[0] === "string" ? keys[0] : keys[0]?.pubkey;
+      }
+
+      function memoFromLogs(tx) {
+        for (const line of tx?.meta?.logMessages || []) {
+          const match = line.match(/^Program log: Memo \(len \d+\): (.*)$/);
+          if (!match) {
+            continue;
+          }
+          const memo = decodeMemo(match[1]);
+          if (memo) {
+            return memo;
+          }
+        }
+        return "";
+      }
+
+      function decodeMemo(raw) {
+        let memo = String(raw || "").trim();
+        if (memo.startsWith('"') && memo.endsWith('"')) {
+          memo = memo.slice(1, -1);
+        }
+        const bracket = memo.match(/^\[\d+\]\s+(.+)$/);
+        if (bracket) {
+          memo = bracket[1].trim();
+        }
+        if (/^[A-Za-z0-9+/]+={0,2}$/.test(memo) && memo.length % 4 !== 1) {
+          try {
+            return atob(memo);
+          } catch (_) {
+            return memo;
+          }
+        }
+        return memo;
+      }
+
+      function cleanContractId(value) {
+        const contractId = String(value || "").trim();
+        return CONTRACT_ID_PATTERN.test(contractId) ? contractId : "";
+      }
+
+      function cleanContextSlug(value) {
+        const slug = String(value || "").trim().toLowerCase();
+        return CONTEXT_SLUG_PATTERN.test(slug) ? slug : "";
+      }
+
+      function renderURLTemplate(template, values) {
+        return String(template || "").replace(/\{(customer|app|chain|contract_id|contract|id)\}/g, (_, key) => {
+          return encodeURIComponent(values[key] || "");
+        });
+      }
+
+      function normalizeHost(input) {
+        let host = String(input || "").trim().replace(/\/+$/, "");
+        if (!host) {
+          return "";
+        }
+        if (host.startsWith('"') && host.endsWith('"')) {
+          host = host.slice(1, -1).trim();
+        }
+        if (!/^https?:\/\//i.test(host)) {
+          host = `https://${host}`;
+        }
+        return host;
+      }
+
+      function safeOrigin(rawURL) {
+        try {
+          return new URL(rawURL).origin;
+        } catch (_) {
+          return "";
+        }
+      }
+
+      function escapeHTML(value) {
+        return String(value == null ? "" : value)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;");
+      }
+
+      function escapeAttribute(value) {
+        return escapeHTML(value).replace(/"/g, "&quot;");
+      }
+
+      function escapeRegExp(value) {
+        return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      }
+
+      function setStatus(title, text) {
+        document.getElementById("statusTitle").textContent = title;
+        document.getElementById("statusText").textContent = text;
+      }
+
+      function showError(message) {
+        document.getElementById("statusCard").classList.add("error");
+        setStatus("Unable to load page", message);
+      }
+    })();
+  </script>
+</body>
+</html>
